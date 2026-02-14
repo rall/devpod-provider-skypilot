@@ -1,0 +1,202 @@
+name: skypilot
+version: v0.1.0
+description: "DevPod provider for GPU VMs via SkyPilot (Lambda, GCP, AWS, Azure)"
+icon: https://skypilot.readthedocs.io/en/latest/_static/SkyPilot_wide_dark.svg
+optionGroups:
+  - options:
+      - CLOUD
+      - ACCELERATORS
+      - REGION
+      - IDLE_TIMEOUT
+      - SKY_CONFIG
+    name: "SkyPilot Options"
+  - options:
+      - AGENT_PATH
+      - INJECT_GIT_CREDENTIALS
+      - INJECT_DOCKER_CREDENTIALS
+    name: "Agent Options"
+options:
+  CLOUD:
+    description: "Cloud provider"
+    default: "lambda"
+    suggestions:
+      - lambda
+      - gcp
+      - aws
+      - azure
+  ACCELERATORS:
+    description: "GPU accelerators in SkyPilot format (e.g. A100:1 or A100:1,H100:1,A10:1 for fallback)"
+    default: "A100:1,H100:1,A10:1"
+  REGION:
+    description: "Cloud region (leave empty for SkyPilot auto-selection)"
+    default: ""
+  IDLE_TIMEOUT:
+    description: "Auto-stop after N minutes idle (0 = disabled)"
+    default: "0"
+  SKY_CONFIG:
+    description: "Path to custom sky YAML (overrides generated config)"
+    default: ""
+  AGENT_PATH:
+    description: "Path to DevPod agent on the remote machine"
+    default: /tmp/devpod/agent
+  INJECT_GIT_CREDENTIALS:
+    description: "Inject local Git credentials into the workspace"
+    default: "true"
+    enum:
+      - "true"
+      - "false"
+  INJECT_DOCKER_CREDENTIALS:
+    description: "Inject local Docker credentials into the workspace"
+    default: "true"
+    enum:
+      - "true"
+      - "false"
+agent:
+  path: ${AGENT_PATH}
+  docker:
+    install: true
+  injectGitCredentials: ${INJECT_GIT_CREDENTIALS}
+  injectDockerCredentials: ${INJECT_DOCKER_CREDENTIALS}
+exec:
+  init: |-
+    if ! command -v sky >/dev/null 2>&1; then
+      echo "ERROR: SkyPilot CLI not found on PATH." >&2
+      echo "Install with: uv tool install 'skypilot[${CLOUD}]'" >&2
+      exit 1
+    fi
+    # Verify cloud credentials
+    if ! sky check 2>&1 | grep -qi "${CLOUD}.*enabled"; then
+      echo "WARNING: ${CLOUD} may not be configured in SkyPilot." >&2
+      echo "Run: sky check" >&2
+    fi
+    echo "SkyPilot ready (cloud: ${CLOUD})"
+  create: |-
+    set -e
+    CLUSTER="${MACHINE_ID}"
+
+    # --- Generate or use custom sky YAML ---
+    if [ -n "${SKY_CONFIG}" ] && [ -f "${SKY_CONFIG}" ]; then
+      SKY_YAML="${SKY_CONFIG}"
+      echo "Using custom sky config: ${SKY_YAML}"
+    else
+      mkdir -p "${MACHINE_FOLDER}"
+      SKY_YAML="${MACHINE_FOLDER}/sky.yaml"
+
+      # Format accelerators: "A100:1,H100:1" → "{A100:1, H100:1}"
+      ACCEL_FMT=$(echo "${ACCELERATORS}" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | tr '\n' ',' | sed 's/,$//')
+      if echo "$ACCEL_FMT" | grep -q ','; then
+        ACCEL_FMT="{$(echo "$ACCEL_FMT" | sed 's/,/, /g')}"
+      fi
+
+      cat > "${SKY_YAML}" <<SKYEOF
+    resources:
+      cloud: ${CLOUD}
+      accelerators: ${ACCEL_FMT}
+      use_spot: false
+      ports:
+        - 22
+    SKYEOF
+
+      # Add region if specified
+      if [ -n "${REGION}" ]; then
+        sed -i "/use_spot:/a\\      region: ${REGION}" "${SKY_YAML}"
+      fi
+
+      echo "Generated sky config for ${CLOUD} with ${ACCEL_FMT}"
+    fi
+
+    # --- Launch ---
+    LAUNCH_ARGS="--yes --retry-until-up"
+    if [ "${IDLE_TIMEOUT}" != "0" ] && [ -n "${IDLE_TIMEOUT}" ]; then
+      LAUNCH_ARGS="${LAUNCH_ARGS} --idle-minutes-to-autostop ${IDLE_TIMEOUT}"
+    fi
+    sky launch "${SKY_YAML}" -c "${CLUSTER}" ${LAUNCH_ARGS}
+
+    # --- Extract connection info ---
+    IP=$(sky status "${CLUSTER}" --ip)
+
+    # Find SSH key from SkyPilot's generated SSH config
+    SSH_CONFIG_FILE=""
+    for f in ~/.sky/generated/ssh/${CLUSTER}.ssh_config ~/.sky/generated/ssh/${CLUSTER}; do
+      if [ -f "$f" ]; then
+        SSH_CONFIG_FILE="$f"
+        break
+      fi
+    done
+
+    SSH_KEY=""
+    SSH_USER="ubuntu"
+    if [ -n "$SSH_CONFIG_FILE" ]; then
+      SSH_KEY=$(grep -i "IdentityFile" "$SSH_CONFIG_FILE" | head -1 | awk '{print $2}')
+      SSH_USER=$(grep -i "^[[:space:]]*User " "$SSH_CONFIG_FILE" | head -1 | awk '{print $2}')
+    fi
+
+    # Fallback: search for key in SkyPilot's key directory
+    if [ -z "$SSH_KEY" ] || [ ! -f "$SSH_KEY" ]; then
+      SSH_KEY=$(find ~/.sky/generated/ssh-keys/ -name "*.pem" -o -name "*.key" 2>/dev/null | sort -t/ -k1 | tail -1)
+    fi
+
+    if [ -z "$SSH_KEY" ] || [ ! -f "$SSH_KEY" ]; then
+      echo "ERROR: Could not find SkyPilot SSH key" >&2
+      exit 1
+    fi
+
+    # --- Store state ---
+    mkdir -p "${MACHINE_FOLDER}"
+    echo "$IP" > "${MACHINE_FOLDER}/instance_ip"
+    echo "$SSH_KEY" > "${MACHINE_FOLDER}/ssh_key_path"
+    echo "$SSH_USER" > "${MACHINE_FOLDER}/ssh_user"
+
+    # --- SSH setup ---
+    ssh-keygen -R "$IP" 2>/dev/null || true
+    ssh-keyscan -H "$IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+    echo "Instance ready: ${CLOUD} ${ACCELERATORS} at ${IP}"
+  delete: |-
+    CLUSTER="${MACHINE_ID}"
+    sky down "${CLUSTER}" --yes 2>/dev/null || true
+    rm -f "${MACHINE_FOLDER}/instance_ip" "${MACHINE_FOLDER}/ssh_key_path" "${MACHINE_FOLDER}/ssh_user"
+    echo "Cluster ${CLUSTER} terminated"
+  start: |-
+    CLUSTER="${MACHINE_ID}"
+    if ! sky start "${CLUSTER}" --yes 2>/dev/null; then
+      echo "start not supported for this cloud — use create instead" >&2
+      exit 1
+    fi
+    # Refresh IP (may change after restart)
+    IP=$(sky status "${CLUSTER}" --ip)
+    echo "$IP" > "${MACHINE_FOLDER}/instance_ip"
+    ssh-keygen -R "$IP" 2>/dev/null || true
+    ssh-keyscan -H "$IP" >> ~/.ssh/known_hosts 2>/dev/null || true
+  stop: |-
+    CLUSTER="${MACHINE_ID}"
+    if ! sky stop "${CLUSTER}" --yes 2>/dev/null; then
+      echo "stop not supported for this cloud — use delete instead" >&2
+      exit 1
+    fi
+  status: |-
+    CLUSTER="${MACHINE_ID}"
+    STATUS_LINE=$(sky status "${CLUSTER}" 2>/dev/null | grep "^${CLUSTER} ")
+    if [ -z "$STATUS_LINE" ]; then
+      echo "NotFound"
+      exit 0
+    fi
+    # sky status columns: NAME LAUNCHED RESOURCES STATUS AUTOSTOP ...
+    STATUS=$(echo "$STATUS_LINE" | awk '{for(i=1;i<=NF;i++) if($i=="UP"||$i=="STOPPED"||$i=="INIT") print $i}')
+    case "$STATUS" in
+      UP)      echo "Running" ;;
+      INIT)    echo "Busy" ;;
+      STOPPED) echo "Stopped" ;;
+      *)       echo "NotFound" ;;
+    esac
+  command: |-
+    IP=$(cat "${MACHINE_FOLDER}/instance_ip" 2>/dev/null)
+    SSH_KEY=$(cat "${MACHINE_FOLDER}/ssh_key_path" 2>/dev/null)
+    SSH_USER=$(cat "${MACHINE_FOLDER}/ssh_user" 2>/dev/null)
+    SSH_USER="${SSH_USER:-ubuntu}"
+    if [ -z "$IP" ] || [ -z "$SSH_KEY" ]; then
+      echo "ERROR: No connection info found. Is the machine created?" >&2
+      exit 1
+    fi
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+      -i "$SSH_KEY" "${SSH_USER}@${IP}" "${COMMAND}"
